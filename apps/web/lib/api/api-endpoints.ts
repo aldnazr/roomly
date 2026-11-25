@@ -43,4 +43,20 @@ export const API_ENDPOINTS = {
     simulate: (id: string) => `/api/payments/${id}/simulate`,
   },
   history: { guest: "/api/reservations", admin: "/api/admin/orders" },
+  refund: {
+    mine: "/api/refunds",
+    detail: (id: string) => `/api/refunds/${id}`,
+    admin: "/api/admin/refunds",
+    approve: (id: string) => `/api/admin/refunds/${id}/approve`,
+    reject: (id: string) => `/api/admin/refunds/${id}/reject`,
+  },
+  review: {
+    create: "/api/reviews",
+    admin: "/api/admin/reviews",
+    moderate: (id: number) => `/api/admin/reviews/${id}`,
+  },
+  report: {
+    occupancy: "/api/admin/reports/occupancy",
+    revenue: "/api/admin/reports/revenue",
+  },
 } as const;

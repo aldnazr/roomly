@@ -1,16 +1,24 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
 import { IconArrowLeft, IconLock } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
-import { GuestHistoryList } from "@/features/histories/components/guest-history-list";
+import {
+  GuestHistoryList,
+  type GuestHistoryItem,
+} from "@/features/histories/components/guest-history-list";
 import { HistoryListSkeleton } from "@/features/histories/components/history-skeleton";
 import {
   HistoryEmpty,
   HistoryError,
 } from "@/features/histories/components/history-states";
 import { useHistoryGuest } from "@/features/histories/use-history";
+import { RefundRequestDialog } from "@/features/refunds/components/refund-request-dialog";
+import { useMyRefunds } from "@/features/refunds/use-refund";
+import type { Refund } from "@/features/refunds/types";
+import { ReviewDialog } from "@/features/reviews/components/review-dialog";
 
 export default function GuestHistoryPage() {
   const { status } = useSession();
@@ -18,7 +26,29 @@ export default function GuestHistoryPage() {
   const { data, isLoading, isError, refetch } = useHistoryGuest({
     enabled: isSignedIn,
   });
+  const refundsQuery = useMyRefunds({ enabled: isSignedIn });
   const orders = data?.data ?? [];
+
+  const [refundTarget, setRefundTarget] = useState<GuestHistoryItem | null>(
+    null,
+  );
+  const [reviewTarget, setReviewTarget] = useState<GuestHistoryItem | null>(
+    null,
+  );
+  // The API has no endpoint for a guest's own reviews, so a submitted review is
+  // only remembered for this page session. A reload cannot restore that state.
+  const [submittedReviewIds, setSubmittedReviewIds] = useState<Set<number>>(
+    () => new Set(),
+  );
+
+  // The list arrives newest first, so keep the first refund per reservation.
+  const refundsByReservation = new Map<string, Refund>();
+  for (const refund of refundsQuery.data?.data ?? []) {
+    const key = String(refund.reservation_id);
+    if (!refundsByReservation.has(key)) {
+      refundsByReservation.set(key, refund);
+    }
+  }
 
   const isPending = status === "loading" || (isSignedIn && isLoading);
 
@@ -79,8 +109,40 @@ export default function GuestHistoryPage() {
       )}
 
       {!isPending && isSignedIn && !isError && (
-        <GuestHistoryList orders={orders} />
+        <GuestHistoryList
+          orders={orders}
+          refundsByReservation={refundsByReservation}
+          refundsLoading={refundsQuery.isLoading}
+          refundsError={refundsQuery.isError}
+          onRetryRefunds={() => refundsQuery.refetch()}
+          onRequestRefund={setRefundTarget}
+          onWriteReview={setReviewTarget}
+          submittedReviewIds={submittedReviewIds}
+        />
       )}
+
+      <RefundRequestDialog
+        open={refundTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRefundTarget(null);
+        }}
+        reservationId={refundTarget ? Number(refundTarget.id) : null}
+      />
+
+      <ReviewDialog
+        open={reviewTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setReviewTarget(null);
+        }}
+        reservationId={reviewTarget ? Number(reviewTarget.id) : null}
+        onSubmitted={(reservationId) =>
+          setSubmittedReviewIds((previous) => {
+            const next = new Set(previous);
+            next.add(reservationId);
+            return next;
+          })
+        }
+      />
     </div>
   );
 }

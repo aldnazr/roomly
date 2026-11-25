@@ -1,5 +1,6 @@
 "use client";
 
+import { HeroSection } from "@/components/hero-section";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -36,6 +37,7 @@ import {
   IconRotate,
   IconShieldLock,
 } from "@tabler/icons-react";
+import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 
@@ -187,17 +189,15 @@ export default function RoleDetailPage() {
 
   return (
     <div className={cn("flex flex-col gap-6", hasFormChange && "pb-28")}>
-      <section className="relative overflow-hidden rounded-4xl bg-card p-6 shadow-sm ring-1 ring-foreground/5 sm:p-8">
-        <div
-          className="pointer-events-none absolute -right-20 -top-24 size-72 rounded-full bg-primary/10 blur-3xl"
-          aria-hidden="true"
-        />
-        <div className="relative grid gap-8 md:grid-cols-[minmax(0,1fr)_18rem] md:items-end">
-          <div>
+      <HeroSection
+        glowClassName="-right-16 -top-28"
+        leftChildren={
+          <>
             <Button
               variant="ghost"
               size="sm"
-              onClick={router.back}
+              render={<Link href="/role" />}
+              nativeButton={false}
               className="-ml-3 mb-5"
             >
               <IconArrowLeft data-icon="inline-start" aria-hidden="true" />
@@ -213,9 +213,10 @@ export default function RoleDetailPage() {
               {role.description ||
                 "Tentukan area dan tindakan yang dapat diakses oleh role ini."}
             </p>
-          </div>
-
-          <div className="rounded-4xl bg-muted/50 p-1 ring-1 ring-foreground/5">
+          </>
+        }
+        rightChildren={
+          <div className="rounded-4xl bg-muted/50 p-1 ring-1 ring-foreground/5 md:w-64">
             <div className="rounded-[calc(2rem-4px)] bg-card p-5">
               <div className="flex items-center justify-between gap-4">
                 <span className="flex size-11 items-center justify-center rounded-2xl bg-primary/10 text-primary ring-1 ring-primary/10">
@@ -240,8 +241,8 @@ export default function RoleDetailPage() {
               </p>
             </div>
           </div>
-        </div>
-      </section>
+        }
+      />
 
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
         <div>

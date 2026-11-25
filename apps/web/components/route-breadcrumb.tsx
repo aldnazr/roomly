@@ -21,6 +21,9 @@ const STATIC_LABELS: Record<string, string> = {
   user: "User",
   role: "Role",
   room: "Rooms",
+  refunds: "Refund",
+  reviews: "Review",
+  reports: "Report",
 };
 
 function humanize(segment: string): string {

@@ -68,6 +68,11 @@ const permissions = [
     description: "Menyetujui permintaan refund.",
   },
   {
+    slug: "reviews.moderate",
+    name: "Moderate reviews",
+    description: "Melihat dan menyembunyikan ulasan tamu.",
+  },
+  {
     slug: "staff.manage",
     name: "Manage staff accounts",
     description: "Membuat, mengubah, menonaktifkan, dan menghapus akun staff.",

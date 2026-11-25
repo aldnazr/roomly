@@ -24,6 +24,9 @@ Express + Turso (libSQL) API for the room booking app.
 - [Payments](#payments)
 - [Reservations](#reservations)
 - [Admin Orders](#admin-orders)
+- [Refunds](#refunds)
+- [Reviews](#reviews)
+- [Reports](#reports)
 
 **Other**
 
@@ -86,6 +89,7 @@ bun run db:setup    # migrate + seed (idempotent, safe to rerun)
 - **Rooms** are idempotent: room types upsert by name, rooms upsert by `room_number` (existing `status` values are preserved).
 - **Room numbers** follow a floor-based pattern: `101`–`106` (Standard), `201`–`205` (Deluxe), `301`–`304` (Family), `401`–`403` (Suite).
 - **Admin** is idempotent: rerunning rotates the admin name, password, and role for the configured `ADMIN_EMAIL`. Users without a stored password hash cannot log in.
+- **Review moderation** needs the `reviews.moderate` permission added by this seed. Run `bun run seed:roles` after deploying so admins receive it; otherwise admin review endpoints return `403`.
 
 ## Deploy (Vercel)
 
@@ -140,6 +144,15 @@ Data persists in Turso, so redeployments do not reset anything.
 | `POST`   | `/api/payments/:id/simulate`            | Reservation access; disabled in production |
 | `GET`    | `/api/reservations`, `/:id`             | Authenticated (own reservations with successful payment) |
 | `GET`    | `/api/admin/orders`                     | `admin` role                               |
+| `POST`   | `/api/refunds`                          | Reservation owner (cancelled, paid booking) |
+| `GET`    | `/api/refunds`, `/:id`                  | Reservation owner                          |
+| `GET`    | `/api/admin/refunds`                    | `refunds.approve`                          |
+| `POST`   | `/api/admin/refunds/:id/approve`, `/reject` | `refunds.approve`                      |
+| `POST`   | `/api/reviews`                          | Reservation owner (after check-out)        |
+| `GET`    | `/api/admin/reviews`                    | `reviews.moderate`                         |
+| `PATCH`  | `/api/admin/reviews/:id`                | `reviews.moderate`                         |
+| `GET`    | `/api/admin/reports/occupancy`          | `reports.occupancy.view`                   |
+| `GET`    | `/api/admin/reports/revenue`            | `reports.revenue.view`                     |
 
 ---
 
@@ -658,6 +671,329 @@ curl -s "http://localhost:4000/api/admin/orders?page=1&limit=20&status=confirmed
 
 ---
 
+## Refunds
+
+Refunds are recorded decisions only: no money moves and the payment provider is not called. A refund covers the full amount of one paid payment, only for a `cancelled` reservation. Each payment can have at most one refund request; a rejected request cannot be submitted again. Approving a refund does not change `payments.status` or `reservations.status`.
+
+Requesting and reading refunds requires `Authorization: Bearer <access_token>` and ownership of the reservation (the caller's account email must match the guest email). Admins use the queue endpoints behind `refunds.approve`.
+
+### Request
+
+`POST /api/refunds`
+
+```jsonc
+{ "reservation_id": 123, "reason": "Rencana berubah" }
+```
+
+- `201` → refund object with `status: "pending"`
+- `400` → invalid reservation id, empty or over-500-character reason
+- `401` → missing, malformed, invalid, or expired token
+- `403` → caller does not own the reservation
+- `404` → reservation not found
+- `409` → reservation is not `cancelled`, has no `paid` payment, or a refund already exists for that payment
+
+The server uses the latest `paid` payment for the reservation and copies its amount. Clients cannot send an amount.
+
+### List and get
+
+`GET /api/refunds` returns the caller's refunds, newest first, without pagination.
+
+`GET /api/refunds/:id`
+
+- `200` → refund object
+- `400` → invalid refund UUID
+- `401` → missing, malformed, invalid, or expired token
+- `403` → caller does not own the refund's reservation
+- `404` → refund not found
+
+```jsonc
+{
+  "data": {
+    "id": "uuid",
+    "reservation_id": 123,
+    "payment_id": "uuid",
+    "amount": 1000000,
+    "currency": "IDR",
+    "reason": "Rencana berubah",
+    "status": "pending",
+    "reviewed_at": null,
+    "review_note": null,
+    "created_at": "2026-11-26T...Z",
+    "updated_at": "2026-11-26T...Z"
+  }
+}
+```
+
+### Admin queue
+
+`GET /api/admin/refunds`
+
+| Parameter        | Description                                                    |
+| ---------------- | -------------------------------------------------------------- |
+| `status`         | `pending`, `approved`, or `rejected`                           |
+| `page`           | Page number (default `1`)                                      |
+| `limit`          | Page size (default `20`, max `100`)                            |
+| `start_date`     | Inclusive lower bound on the refund creation date (`YYYY-MM-DD`) |
+| `end_date`       | Inclusive upper bound on the refund creation date (`YYYY-MM-DD`) |
+| `reservation_id` | Filter by reservation                                          |
+
+Each item is the refund object plus `reservation`, `guest`, `payment`, `requested_by`, and `reviewed_by` summary objects. The response uses the standard `data` and `meta` envelope:
+
+```jsonc
+{
+  "data": [
+    {
+      "id": "uuid",
+      "reservation_id": 123,
+      "payment_id": "uuid",
+      "amount": 1000000,
+      "currency": "IDR",
+      "reason": "Rencana berubah",
+      "status": "pending",
+      "reviewed_at": null,
+      "review_note": null,
+      "created_at": "2026-11-26T...Z",
+      "updated_at": "2026-11-26T...Z",
+      "reservation": {
+        "id": 123,
+        "status": "cancelled",
+        "check_in": "2026-12-01",
+        "check_out": "2026-12-03",
+        "total_price": 1000000,
+        "room_type": { "id": "uuid", "name": "Deluxe" }
+      },
+      "guest": { "id": 1, "name": "Guest", "email": "guest@example.com", "phone": null },
+      "payment": {
+        "id": "uuid",
+        "amount": 1000000,
+        "currency": "IDR",
+        "method": "va",
+        "bank": "bca",
+        "status": "paid",
+        "paid_at": "2026-11-25T...Z"
+      },
+      "requested_by": { "id": 2, "name": "Guest", "email": "guest@example.com" },
+      "reviewed_by": null
+    }
+  ],
+  "meta": {
+    "page": 1,
+    "limit": 20,
+    "total": 1,
+    "total_pages": 1,
+    "filters": { "status": "pending", "page": 1, "limit": 20 }
+  }
+}
+```
+
+### Approve or reject
+
+`POST /api/admin/refunds/:id/approve` with optional `{ "note": "..." }`.
+
+- `200` → updated refund with `status: "approved"`, `reviewed_at`, and `reviewed_by`
+- `400` → note over 500 characters
+- `401` / `403` → missing token or lacking `refunds.approve`
+- `404` → refund not found
+- `409` → refund is not `pending` (already reviewed)
+
+`POST /api/admin/refunds/:id/reject` with required `{ "reason": "..." }`.
+
+- `200` → updated refund with `status: "rejected"`, `review_note`, `reviewed_at`, and `reviewed_by`
+- `400` → missing, empty, or over-500-character reason
+- `401` / `403` → missing token or lacking `refunds.approve`
+- `404` → refund not found
+- `409` → refund is not `pending` (already reviewed)
+
+Reviews use a conditional `status = 'pending'` update, so only the first decision wins.
+
+## Reviews
+
+Guests can review their own reservation after it reaches `checked_out`. Each reservation allows one review. There is no public review listing and guests cannot edit or delete reviews. Admins list and moderate reviews with `reviews.moderate`.
+
+### Submit
+
+`POST /api/reviews`
+
+```jsonc
+{ "reservation_id": 123, "rating": 5, "comment": "Kamar bersih" }
+```
+
+- `201` → review object
+- `400` → rating is not an integer from 1 to 5, comment is empty or over 1000 characters, or reservation id is invalid
+- `401` → missing, malformed, invalid, or expired token
+- `403` → caller does not own the reservation
+- `404` → reservation not found
+- `409` → reservation is not `checked_out` or a review already exists
+
+```jsonc
+{
+  "data": {
+    "id": 1,
+    "reservation_id": 123,
+    "rating": 5,
+    "comment": "Kamar bersih",
+    "hidden": false,
+    "created_at": "2026-11-26T...Z",
+    "updated_at": "2026-11-26T...Z"
+  }
+}
+```
+
+### Admin list
+
+`GET /api/admin/reviews`
+
+| Parameter       | Description                                                    |
+| --------------- | -------------------------------------------------------------- |
+| `page`          | Page number (default `1`)                                      |
+| `limit`         | Page size (default `20`, max `100`)                            |
+| `rating`        | Filter by rating (`1`–`5`)                                     |
+| `room_type_id`  | Filter by the reservation's room type UUID                      |
+| `hidden`        | `true` or `false`                                              |
+| `start_date`    | Inclusive lower bound on the review creation date (`YYYY-MM-DD`) |
+| `end_date`      | Inclusive upper bound on the review creation date (`YYYY-MM-DD`) |
+
+Items include `reservation`, `guest`, and `room_type` summary objects. `meta.summary` reflects the filtered result set:
+
+```jsonc
+{
+  "data": [
+    {
+      "id": 1,
+      "reservation_id": 123,
+      "rating": 5,
+      "comment": "Kamar bersih",
+      "hidden": false,
+      "created_at": "2026-11-26T...Z",
+      "updated_at": "2026-11-26T...Z",
+      "reservation": {
+        "id": 123,
+        "status": "checked_out",
+        "check_in": "2026-11-01",
+        "check_out": "2026-11-03",
+        "total_price": 1000000
+      },
+      "guest": { "id": 1, "name": "Guest", "email": "guest@example.com", "phone": null },
+      "room_type": { "id": "uuid", "name": "Deluxe" }
+    }
+  ],
+  "meta": {
+    "page": 1,
+    "limit": 20,
+    "total": 1,
+    "total_pages": 1,
+    "filters": { "page": 1, "limit": 20 },
+    "summary": {
+      "count": 1,
+      "average_rating": 5,
+      "distribution": { "1": 0, "2": 0, "3": 0, "4": 0, "5": 1 }
+    }
+  }
+}
+```
+
+### Moderate
+
+`PATCH /api/admin/reviews/:id` with exactly `{ "hidden": true }` or `{ "hidden": false }`.
+
+- `200` → updated review object
+- `400` → body is not exactly `{ hidden: boolean }`
+- `401` / `403` → missing token or lacking `reviews.moderate`
+- `404` → review not found
+
+## Reports
+
+Both report endpoints require `Authorization: Bearer <access_token>` and the matching report permission. `start_date` and `end_date` are required, inclusive, and cannot span more than 366 days. `room_type_id` is an optional UUID filter. Dates and stored timestamps are UTC; revenue grouping uses the date prefix of the stored ISO timestamp without timezone conversion.
+
+### Occupancy
+
+`GET /api/admin/reports/occupancy?start_date=2026-11-01&end_date=2026-11-30&room_type_id=<uuid>`
+
+- A reservation occupies date `D` when `check_in <= D < check_out` and its status is `confirmed`, `checked_in`, or `checked_out`.
+- `pending`, `pending_payment`, and `cancelled` reservations are excluded.
+- Reservations count by room type even when `room_id` is null.
+- `total_rooms` is the current physical `rooms` count per type, including rooms in `maintenance`. Historical maintenance is not tracked.
+- `room_nights_available = total_rooms * days`; rates are percentages rounded to two decimals, or `0` when the denominator is `0`.
+
+```jsonc
+{
+  "data": {
+    "range": { "start_date": "2026-11-01", "end_date": "2026-11-30", "days": 30 },
+    "summary": {
+      "total_rooms": 18,
+      "room_nights_available": 540,
+      "room_nights_occupied": 312,
+      "occupancy_rate": 57.78
+    },
+    "daily": [
+      { "date": "2026-11-01", "total_rooms": 18, "occupied_rooms": 12, "occupancy_rate": 66.67 }
+    ],
+    "by_room_type": [
+      {
+        "room_type": { "id": "uuid", "name": "Deluxe" },
+        "total_rooms": 5,
+        "room_nights_available": 150,
+        "room_nights_occupied": 90,
+        "occupancy_rate": 60
+      }
+    ]
+  }
+}
+```
+
+### Revenue
+
+`GET /api/admin/reports/revenue?start_date=2026-11-01&end_date=2026-11-30&room_type_id=<uuid>`
+
+Revenue is cash-basis:
+
+- Gross revenue sums `payments.amount` for `paid` payments by the UTC date of `paid_at`.
+- Refunds total sums `refunds.amount` for `approved` refunds by the UTC date of `reviewed_at`.
+- Net revenue is gross minus refunds. It can be negative when earlier payments are refunded in the period.
+- `by_payment_method` covers gross only; refunds are not attributed to a payment method.
+- `by_room_type` attributes both payments and refunds through `reservations.room_type_id`.
+
+```jsonc
+{
+  "data": {
+    "range": { "start_date": "2026-11-01", "end_date": "2026-11-30", "days": 30 },
+    "currency": "IDR",
+    "summary": {
+      "gross_revenue": 12500000,
+      "refunds_total": 1000000,
+      "net_revenue": 11500000,
+      "paid_payment_count": 14,
+      "refund_count": 1
+    },
+    "daily": [
+      {
+        "date": "2026-11-01",
+        "gross_revenue": 2000000,
+        "refunds_total": 0,
+        "net_revenue": 2000000,
+        "paid_payment_count": 2,
+        "refund_count": 0
+      }
+    ],
+    "by_room_type": [
+      {
+        "room_type": { "id": "uuid", "name": "Deluxe" },
+        "gross_revenue": 5000000,
+        "refunds_total": 1000000,
+        "net_revenue": 4000000
+      }
+    ],
+    "by_payment_method": [
+      { "method": "va", "gross_revenue": 8000000, "payment_count": 9 }
+    ]
+  }
+}
+```
+
+Common errors for both reports: `400` for a missing/invalid date, `end_date` before `start_date`, or a range over 366 days; `401` for a missing/invalid token; `403` for a caller without the report permission.
+
+---
+
 ## Known limitations
 
 - Access tokens cannot be revoked before they expire.
@@ -665,3 +1001,6 @@ curl -s "http://localhost:4000/api/admin/orders?page=1&limit=20&status=confirmed
 - Rate limits (register and the public room catalog) are kept in the API process memory. They reset on deploy and do not span multiple instances.
 - The payment expiry sweeper runs in-process every 30 seconds. It resets on deploy and does not span multiple instances.
 - Payments use the mock provider by default (`PAYMENT_PROVIDER=mock`). The provider is swappable, but only `mock` is implemented. Webhook callbacks are verified with `MOCK_WEBHOOK_SECRET`.
+- Refunds are recorded decisions only. No provider refund or money movement is performed, and approving a refund does not change payment or reservation status.
+- Reviews have no public listing and no guest edit/delete. Only admins can list and hide reviews.
+- Report dates and stored timestamps are UTC. Occupancy uses the current physical room count; historical maintenance and room-status changes are not tracked.

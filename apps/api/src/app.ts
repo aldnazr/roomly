@@ -21,6 +21,11 @@ import { availabilityRouter } from "./availability/routes";
 import { paymentsRouter } from "./payments/routes";
 import { reservationsRouter } from "./reservations/routes";
 import { adminOrderHistoryRouter } from "./order-history/routes";
+import { refundsRouter } from "./refunds/routes";
+import { adminRefundsRouter } from "./refunds/admin-routes";
+import { reviewsRouter } from "./reviews/routes";
+import { adminReviewsRouter } from "./reviews/admin-routes";
+import { reportsRouter } from "./reports/routes";
 
 const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
   if (err instanceof HttpError) {
@@ -84,6 +89,11 @@ export function createApp() {
   app.use("/api/reservations", reservationsRouter);
   app.use("/api/admin/orders", adminOrderHistoryRouter);
   app.use("/api/payments", paymentsRouter);
+  app.use("/api/refunds", refundsRouter);
+  app.use("/api/reviews", reviewsRouter);
+  app.use("/api/admin/refunds", adminRefundsRouter);
+  app.use("/api/admin/reviews", adminReviewsRouter);
+  app.use("/api/admin/reports", reportsRouter);
 
   app.use((_req, res) => {
     res.status(404).json({ error: { message: "Not found" } });

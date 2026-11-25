@@ -67,7 +67,7 @@ describe("migrations", () => {
     const applied = (
       await query<{ id: number }>("SELECT id FROM schema_migrations ORDER BY id ASC")
     ).map((row) => row.id);
-    expect(applied).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(applied).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
     const columns = (
       await query<{ name: string }>("PRAGMA table_info(users)")
@@ -99,7 +99,7 @@ describe("migrations", () => {
     const count = (
       await queryOne<{ n: number }>("SELECT COUNT(*) AS n FROM schema_migrations")
     )!.n;
-    expect(count).toBe(11);
+    expect(count).toBe(12);
   });
 });
 
@@ -292,6 +292,7 @@ describe("permissions API", () => {
       "reports.occupancy.view",
       "reports.revenue.view",
       "refunds.approve",
+      "reviews.moderate",
       "staff.manage",
       "permissions.manage",
       "users.manage",
@@ -946,6 +947,828 @@ describe("public room-types API", () => {
 
   test("keeps the staff room-types route behind authentication", async () => {
     expect((await fetch(`${baseUrl}/api/room-types`)).status).toBe(401);
+  });
+});
+
+describe("refunds, reviews, and reports API", () => {
+  const request = (
+    path: string,
+    options: { method?: string; token?: string; body?: unknown } = {},
+  ) =>
+    fetch(`${baseUrl}${path}`, {
+      method: options.method ?? "GET",
+      headers: {
+        ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
+      },
+      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    });
+
+  let adminToken: string;
+  let adminId: number;
+  let refundTokenA: string;
+  let refundTokenB: string;
+  let reviewTokenA: string;
+  let reviewTokenB: string;
+  let reportToken: string;
+
+  let refundReservationId: number;
+  let refundRejectReservationId: number;
+  let nonCancelledReservationId: number;
+  let noPaidReservationId: number;
+  let refundPaymentId: string;
+  let refundRejectPaymentId: string;
+
+  let reviewReservationId: number;
+  let notCheckedOutReservationId: number;
+  let reviewRoomTypeId: string;
+
+  let reportRoomTypeId: string;
+  let createdRefundId: string;
+  let rejectedRefundId: string;
+  let createdReviewId: number;
+
+  beforeAll(async () => {
+    const adminLogin = await login({
+      email: "admin@example.com",
+      password: "rotated-password-456",
+    });
+    const adminJson = (await adminLogin.json()) as {
+      data: { access_token: string; user: { id: number } };
+    };
+    adminToken = adminJson.data.access_token;
+    adminId = adminJson.data.user.id;
+
+    const password = "fixture-pass-123";
+    const passwordHash = await bcrypt.hash(password, 12);
+
+    const createUser = async (name: string, email: string) =>
+      insertReturningId(
+        "INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, 'guest', ?) RETURNING id",
+        [name, email, passwordHash],
+      );
+
+    await createUser("Refund Guest A", "refundguesta@example.com");
+    await createUser("Refund Guest B", "refundguestb@example.com");
+    await createUser("Review Guest A", "reviewguesta@example.com");
+    await createUser("Review Guest B", "reviewguestb@example.com");
+    const reportUserId = await createUser("Report Guest", "reportguest@example.com");
+
+    const loginToken = async (email: string) => {
+      const res = await login({ email, password });
+      return ((await res.json()) as { data: { access_token: string } }).data.access_token;
+    };
+
+    refundTokenA = await loginToken("refundguesta@example.com");
+    refundTokenB = await loginToken("refundguestb@example.com");
+    reviewTokenA = await loginToken("reviewguesta@example.com");
+    reviewTokenB = await loginToken("reviewguestb@example.com");
+    reportToken = await loginToken("reportguest@example.com");
+
+    const refundGuestAId = await insertReturningId(
+      "INSERT INTO guests (name, email) VALUES ('Refund Guest A', 'refundguesta@example.com') RETURNING id",
+    );
+    const reviewGuestAId = await insertReturningId(
+      "INSERT INTO guests (name, email) VALUES ('Review Guest A', 'reviewguesta@example.com') RETURNING id",
+    );
+    const reportGuestId = await insertReturningId(
+      "INSERT INTO guests (name, email) VALUES ('Report Guest', 'reportguest@example.com') RETURNING id",
+    );
+
+    reviewRoomTypeId = await insertReturningUuid(
+      `INSERT INTO room_types (id, name, base_price, capacity, description, amenities, photos, total_rooms)
+       VALUES (?, 'Refund Review Type', 500000, 2, 'Fixture type', '[]', '[]', 1) RETURNING id`,
+      [newId()],
+    );
+
+    const reviewRoomId = await insertReturningUuid(
+      "INSERT INTO rooms (id, room_type_id, room_number, status) VALUES (?, ?, 'RV-101', 'available') RETURNING id",
+      [newId(), reviewRoomTypeId],
+    );
+
+    refundReservationId = await insertReturningId(
+      `INSERT INTO reservations (guest_id, room_type_id, check_in, check_out, status, total_price, created_at)
+       VALUES (?, ?, '2026-10-01', '2026-10-03', 'cancelled', 1000000, '2026-09-28T09:00:00.000Z') RETURNING id`,
+      [refundGuestAId, reviewRoomTypeId],
+    );
+    refundRejectReservationId = await insertReturningId(
+      `INSERT INTO reservations (guest_id, room_type_id, check_in, check_out, status, total_price, created_at)
+       VALUES (?, ?, '2026-10-05', '2026-10-07', 'cancelled', 750000, '2026-09-28T09:00:00.000Z') RETURNING id`,
+      [refundGuestAId, reviewRoomTypeId],
+    );
+    nonCancelledReservationId = await insertReturningId(
+      `INSERT INTO reservations (guest_id, room_type_id, check_in, check_out, status, total_price, created_at)
+       VALUES (?, ?, '2026-10-08', '2026-10-10', 'confirmed', 1000000, '2026-09-28T09:00:00.000Z') RETURNING id`,
+      [refundGuestAId, reviewRoomTypeId],
+    );
+    noPaidReservationId = await insertReturningId(
+      `INSERT INTO reservations (guest_id, room_type_id, check_in, check_out, status, total_price, created_at)
+       VALUES (?, ?, '2026-10-11', '2026-10-13', 'cancelled', 1000000, '2026-09-28T09:00:00.000Z') RETURNING id`,
+      [refundGuestAId, reviewRoomTypeId],
+    );
+
+    const createPayment = async (
+      reservationId: number,
+      amount: number,
+      method: "va" | "qris",
+      bank: string | null,
+      paidAt: string,
+    ) => {
+      const id = newId();
+      await db.execute({
+        sql: `INSERT INTO payments (
+          id, reservation_id, amount, method, bank, status, provider_ref, expires_at, paid_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?)`,
+        args: [id, String(reservationId), amount, method, bank, id, paidAt, paidAt, paidAt, paidAt],
+      });
+      return id;
+    };
+
+    refundPaymentId = await createPayment(
+      refundReservationId,
+      1000000,
+      "va",
+      "bca",
+      "2026-10-02T10:00:00.000Z",
+    );
+    refundRejectPaymentId = await createPayment(
+      refundRejectReservationId,
+      750000,
+      "qris",
+      null,
+      "2026-10-06T10:00:00.000Z",
+    );
+
+    reviewReservationId = await insertReturningId(
+      `INSERT INTO reservations (guest_id, room_type_id, room_id, check_in, check_out, status, total_price, created_at)
+       VALUES (?, ?, ?, '2026-08-01', '2026-08-03', 'checked_out', 800000, '2026-07-20T09:00:00.000Z') RETURNING id`,
+      [reviewGuestAId, reviewRoomTypeId, reviewRoomId],
+    );
+    notCheckedOutReservationId = await insertReturningId(
+      `INSERT INTO reservations (guest_id, room_type_id, check_in, check_out, status, total_price, created_at)
+       VALUES (?, ?, '2026-08-10', '2026-08-12', 'confirmed', 800000, '2026-07-20T09:00:00.000Z') RETURNING id`,
+      [reviewGuestAId, reviewRoomTypeId],
+    );
+
+    reportRoomTypeId = await insertReturningUuid(
+      `INSERT INTO room_types (id, name, base_price, capacity, description, amenities, photos, total_rooms)
+       VALUES (?, 'Report Type', 650000, 2, 'Report fixture type', '[]', '[]', 2) RETURNING id`,
+      [newId()],
+    );
+    const reportRoom1Id = await insertReturningUuid(
+      "INSERT INTO rooms (id, room_type_id, room_number, status) VALUES (?, ?, 'RP-101', 'available') RETURNING id",
+      [newId(), reportRoomTypeId],
+    );
+    const reportRoom2Id = await insertReturningUuid(
+      "INSERT INTO rooms (id, room_type_id, room_number, status) VALUES (?, ?, 'RP-102', 'available') RETURNING id",
+      [newId(), reportRoomTypeId],
+    );
+
+    const reportReservation1Id = await insertReturningId(
+      `INSERT INTO reservations (guest_id, room_type_id, room_id, check_in, check_out, status, total_price, created_at)
+       VALUES (?, ?, ?, '2026-07-10', '2026-07-12', 'confirmed', 500000, '2026-06-20T09:00:00.000Z') RETURNING id`,
+      [reportGuestId, reportRoomTypeId, reportRoom1Id],
+    );
+    const reportReservation2Id = await insertReturningId(
+      `INSERT INTO reservations (guest_id, room_type_id, room_id, check_in, check_out, status, total_price, created_at)
+       VALUES (?, ?, ?, '2026-07-11', '2026-07-13', 'checked_out', 300000, '2026-06-20T09:00:00.000Z') RETURNING id`,
+      [reportGuestId, reportRoomTypeId, reportRoom2Id],
+    );
+
+    await createPayment(
+      reportReservation1Id,
+      500000,
+      "va",
+      "bca",
+      "2026-07-10T08:00:00.000Z",
+    );
+    const reportPayment2Id = await createPayment(
+      reportReservation2Id,
+      300000,
+      "qris",
+      null,
+      "2026-07-11T09:00:00.000Z",
+    );
+    await createPayment(
+      reportReservation1Id,
+      200000,
+      "va",
+      "bni",
+      "2026-07-12T10:00:00.000Z",
+    );
+
+    await db.execute({
+      sql: `INSERT INTO refunds (
+        id, reservation_id, payment_id, amount, reason, status, requested_by, reviewed_by,
+        reviewed_at, review_note, created_at, updated_at
+      ) VALUES (?, ?, ?, 300000, 'Late cancellation', 'approved', ?, ?, ?, 'Approved', ?, ?)`,
+      args: [
+        newId(),
+        reportReservation2Id,
+        reportPayment2Id,
+        reportUserId,
+        adminId,
+        "2026-07-11T12:00:00.000Z",
+        "2026-07-10T10:00:00.000Z",
+        "2026-07-11T12:00:00.000Z",
+      ],
+    });
+  });
+
+  describe("guest refunds", () => {
+    test("creates a full refund for a cancelled reservation and rejects a duplicate", async () => {
+      const res = await request("/api/refunds", {
+        method: "POST",
+        token: refundTokenA,
+        body: { reservation_id: refundReservationId, reason: "Rencana berubah" },
+      });
+      expect(res.status).toBe(201);
+
+      const { data } = (await res.json()) as {
+        data: {
+          id: string;
+          reservation_id: number;
+          payment_id: string;
+          amount: number;
+          currency: string;
+          reason: string | null;
+          status: string;
+          reviewed_at: string | null;
+          review_note: string | null;
+        };
+      };
+      expect(data).toMatchObject({
+        reservation_id: refundReservationId,
+        payment_id: refundPaymentId,
+        amount: 1000000,
+        currency: "IDR",
+        reason: "Rencana berubah",
+        status: "pending",
+        reviewed_at: null,
+        review_note: null,
+      });
+      createdRefundId = data.id;
+
+      const duplicate = await request("/api/refunds", {
+        method: "POST",
+        token: refundTokenA,
+        body: { reservation_id: refundReservationId },
+      });
+      expect(duplicate.status).toBe(409);
+    });
+
+    test("lists and reads only the caller's refunds", async () => {
+      const listA = await request("/api/refunds", { token: refundTokenA });
+      expect(listA.status).toBe(200);
+      const dataA = ((await listA.json()) as { data: { id: string }[] }).data;
+      expect(dataA.map((refund) => refund.id)).toContain(createdRefundId);
+
+      const listB = await request("/api/refunds", { token: refundTokenB });
+      expect(listB.status).toBe(200);
+      const dataB = ((await listB.json()) as { data: { id: string }[] }).data;
+      expect(dataB.map((refund) => refund.id)).not.toContain(createdRefundId);
+
+      expect((await request(`/api/refunds/${createdRefundId}`, { token: refundTokenA })).status).toBe(200);
+      expect((await request(`/api/refunds/${createdRefundId}`, { token: refundTokenB })).status).toBe(403);
+      expect((await request(`/api/refunds/${newId()}`, { token: refundTokenA })).status).toBe(404);
+      expect((await request("/api/refunds/not-a-uuid", { token: refundTokenA })).status).toBe(400);
+
+      const foreignCreate = await request("/api/refunds", {
+        method: "POST",
+        token: refundTokenB,
+        body: { reservation_id: refundReservationId },
+      });
+      expect(foreignCreate.status).toBe(403);
+    });
+
+    test("rejects non-cancelled reservations, missing paid payments, and invalid input", async () => {
+      const nonCancelled = await request("/api/refunds", {
+        method: "POST",
+        token: refundTokenA,
+        body: { reservation_id: nonCancelledReservationId },
+      });
+      expect(nonCancelled.status).toBe(409);
+
+      const noPaid = await request("/api/refunds", {
+        method: "POST",
+        token: refundTokenA,
+        body: { reservation_id: noPaidReservationId },
+      });
+      expect(noPaid.status).toBe(409);
+
+      expect(
+        (
+          await request("/api/refunds", {
+            method: "POST",
+            token: refundTokenA,
+            body: { reservation_id: 999999999 },
+          })
+        ).status,
+      ).toBe(404);
+
+      expect(
+        (
+          await request("/api/refunds", {
+            method: "POST",
+            token: refundTokenA,
+            body: { reservation_id: "not-a-number" },
+          })
+        ).status,
+      ).toBe(400);
+    });
+
+    test("denies the admin queue to callers without refunds.approve", async () => {
+      expect((await request("/api/admin/refunds", { token: refundTokenA })).status).toBe(403);
+      expect(
+        (
+          await request(`/api/admin/refunds/${createdRefundId}/approve`, {
+            method: "POST",
+            token: refundTokenA,
+            body: {},
+          })
+        ).status,
+      ).toBe(403);
+    });
+
+    test("lists the admin queue with filters and joined details", async () => {
+      const res = await request(
+        `/api/admin/refunds?status=pending&reservation_id=${refundReservationId}&page=1&limit=20`,
+        { token: adminToken },
+      );
+      expect(res.status).toBe(200);
+
+      const json = (await res.json()) as {
+        data: {
+          id: string;
+          status: string;
+          reservation: { id: number; status: string; room_type: { id: string } | null };
+          guest: { email: string | null } | null;
+          payment: { id: string; amount: number } | null;
+          requested_by: { id: number } | null;
+        }[];
+        meta: {
+          page: number;
+          limit: number;
+          total: number;
+          total_pages: number;
+          filters: { status?: string; reservation_id?: number };
+        };
+      };
+
+      expect(json.data).toHaveLength(1);
+      expect(json.data[0]!.id).toBe(createdRefundId);
+      expect(json.data[0]!.reservation.id).toBe(refundReservationId);
+      expect(json.data[0]!.reservation.status).toBe("cancelled");
+      expect(json.data[0]!.guest?.email).toBe("refundguesta@example.com");
+      expect(json.data[0]!.payment?.id).toBe(refundPaymentId);
+      expect(json.data[0]!.requested_by?.id).toEqual(expect.any(Number));
+      expect(json.meta).toMatchObject({
+        page: 1,
+        limit: 20,
+        total: 1,
+        total_pages: 1,
+        filters: { status: "pending", reservation_id: refundReservationId },
+      });
+    });
+
+    test("approves once and rejects double review", async () => {
+      const res = await request(`/api/admin/refunds/${createdRefundId}/approve`, {
+        method: "POST",
+        token: adminToken,
+        body: { note: "Disetujui" },
+      });
+      expect(res.status).toBe(200);
+
+      const { data } = (await res.json()) as {
+        data: {
+          status: string;
+          reviewed_at: string | null;
+          review_note: string | null;
+          reviewed_by: { id: number } | null;
+        };
+      };
+      expect(data.status).toBe("approved");
+      expect(data.reviewed_at).toBeString();
+      expect(data.review_note).toBe("Disetujui");
+      expect(data.reviewed_by?.id).toBe(adminId);
+
+      const again = await request(`/api/admin/refunds/${createdRefundId}/approve`, {
+        method: "POST",
+        token: adminToken,
+        body: {},
+      });
+      expect(again.status).toBe(409);
+    });
+
+    test("rejects with a required reason and rejects a second review", async () => {
+      const created = await request("/api/refunds", {
+        method: "POST",
+        token: refundTokenA,
+        body: { reservation_id: refundRejectReservationId, reason: "Butuh dana" },
+      });
+      expect(created.status).toBe(201);
+      rejectedRefundId = ((await created.json()) as { data: { id: string } }).data.id;
+
+      const missingReason = await request(`/api/admin/refunds/${rejectedRefundId}/reject`, {
+        method: "POST",
+        token: adminToken,
+        body: {},
+      });
+      expect(missingReason.status).toBe(400);
+
+      const res = await request(`/api/admin/refunds/${rejectedRefundId}/reject`, {
+        method: "POST",
+        token: adminToken,
+        body: { reason: "Bukti pembayaran tidak valid" },
+      });
+      expect(res.status).toBe(200);
+
+      const { data } = (await res.json()) as {
+        data: { status: string; review_note: string | null; reviewed_at: string | null };
+      };
+      expect(data.status).toBe("rejected");
+      expect(data.review_note).toBe("Bukti pembayaran tidak valid");
+      expect(data.reviewed_at).toBeString();
+
+      const again = await request(`/api/admin/refunds/${rejectedRefundId}/reject`, {
+        method: "POST",
+        token: adminToken,
+        body: { reason: "Coba lagi" },
+      });
+      expect(again.status).toBe(409);
+    });
+  });
+
+  describe("reviews", () => {
+    test("creates one review after checkout and rejects a duplicate", async () => {
+      const res = await request("/api/reviews", {
+        method: "POST",
+        token: reviewTokenA,
+        body: { reservation_id: reviewReservationId, rating: 5, comment: "Kamar bersih" },
+      });
+      expect(res.status).toBe(201);
+
+      const { data } = (await res.json()) as {
+        data: { id: number; reservation_id: number; rating: number; comment: string; hidden: boolean };
+      };
+      expect(data).toMatchObject({
+        reservation_id: reviewReservationId,
+        rating: 5,
+        comment: "Kamar bersih",
+        hidden: false,
+      });
+      createdReviewId = data.id;
+
+      const duplicate = await request("/api/reviews", {
+        method: "POST",
+        token: reviewTokenA,
+        body: { reservation_id: reviewReservationId, rating: 4 },
+      });
+      expect(duplicate.status).toBe(409);
+    });
+
+    test("denies non-owners, non-checked-out reservations, and invalid ratings", async () => {
+      expect(
+        (
+          await request("/api/reviews", {
+            method: "POST",
+            token: reviewTokenB,
+            body: { reservation_id: reviewReservationId, rating: 5 },
+          })
+        ).status,
+      ).toBe(403);
+
+      expect(
+        (
+          await request("/api/reviews", {
+            method: "POST",
+            token: reviewTokenA,
+            body: { reservation_id: notCheckedOutReservationId, rating: 4 },
+          })
+        ).status,
+      ).toBe(409);
+
+      expect(
+        (
+          await request("/api/reviews", {
+            method: "POST",
+            token: reviewTokenA,
+            body: { reservation_id: notCheckedOutReservationId, rating: 6 },
+          })
+        ).status,
+      ).toBe(400);
+
+      expect(
+        (
+          await request("/api/reviews", {
+            method: "POST",
+            token: reviewTokenA,
+            body: { reservation_id: notCheckedOutReservationId, rating: 4.5 },
+          })
+        ).status,
+      ).toBe(400);
+    });
+
+    test("summarizes, hides, and unhides reviews for moderators", async () => {
+      const res = await request(
+        `/api/admin/reviews?room_type_id=${reviewRoomTypeId}&page=1&limit=20`,
+        { token: adminToken },
+      );
+      expect(res.status).toBe(200);
+
+      const json = (await res.json()) as {
+        data: {
+          id: number;
+          hidden: boolean;
+          room_type: { id: string } | null;
+          guest: { email: string | null } | null;
+        }[];
+        meta: {
+          total: number;
+          summary: {
+            count: number;
+            average_rating: number;
+            distribution: Record<string, number>;
+          };
+        };
+      };
+
+      expect(json.data).toHaveLength(1);
+      expect(json.data[0]!.id).toBe(createdReviewId);
+      expect(json.data[0]!.room_type?.id).toBe(reviewRoomTypeId);
+      expect(json.data[0]!.guest?.email).toBe("reviewguesta@example.com");
+      expect(json.meta.total).toBe(1);
+      expect(json.meta.summary).toEqual({
+        count: 1,
+        average_rating: 5,
+        distribution: { "1": 0, "2": 0, "3": 0, "4": 0, "5": 1 },
+      });
+
+      const hidden = await request(`/api/admin/reviews/${createdReviewId}`, {
+        method: "PATCH",
+        token: adminToken,
+        body: { hidden: true },
+      });
+      expect(hidden.status).toBe(200);
+      expect(((await hidden.json()) as { data: { hidden: boolean } }).data.hidden).toBeTrue();
+
+      const hiddenList = await request(
+        `/api/admin/reviews?room_type_id=${reviewRoomTypeId}&hidden=true`,
+        { token: adminToken },
+      );
+      expect(
+        ((await hiddenList.json()) as { meta: { total: number } }).meta.total,
+      ).toBe(1);
+
+      const unhidden = await request(`/api/admin/reviews/${createdReviewId}`, {
+        method: "PATCH",
+        token: adminToken,
+        body: { hidden: false },
+      });
+      expect(unhidden.status).toBe(200);
+      expect(((await unhidden.json()) as { data: { hidden: boolean } }).data.hidden).toBeFalse();
+
+      const zeroRating = await request(
+        `/api/admin/reviews?room_type_id=${reviewRoomTypeId}&rating=4`,
+        { token: adminToken },
+      );
+      const zeroJson = (await zeroRating.json()) as {
+        meta: {
+          total: number;
+          summary: {
+            count: number;
+            average_rating: number;
+            distribution: Record<string, number>;
+          };
+        };
+      };
+      expect(zeroJson.meta.total).toBe(0);
+      expect(zeroJson.meta.summary).toEqual({
+        count: 0,
+        average_rating: 0,
+        distribution: { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 },
+      });
+    });
+
+    test("rejects malformed moderation bodies and denies non-moderators", async () => {
+      expect(
+        (
+          await request(`/api/admin/reviews/${createdReviewId}`, {
+            method: "PATCH",
+            token: adminToken,
+            body: { hidden: true, extra: 1 },
+          })
+        ).status,
+      ).toBe(400);
+
+      expect(
+        (
+          await request(`/api/admin/reviews/${createdReviewId}`, {
+            method: "PATCH",
+            token: adminToken,
+            body: {},
+          })
+        ).status,
+      ).toBe(400);
+
+      expect((await request("/api/admin/reviews", { token: reviewTokenA })).status).toBe(403);
+      expect(
+        (
+          await request(`/api/admin/reviews/${createdReviewId}`, {
+            method: "PATCH",
+            token: reviewTokenA,
+            body: { hidden: true },
+          })
+        ).status,
+      ).toBe(403);
+    });
+  });
+
+  describe("reports", () => {
+    test("computes occupancy room-nights and rates across a date range", async () => {
+      const res = await request(
+        `/api/admin/reports/occupancy?start_date=2026-07-10&end_date=2026-07-12&room_type_id=${reportRoomTypeId}`,
+        { token: adminToken },
+      );
+      expect(res.status).toBe(200);
+
+      const { data } = (await res.json()) as {
+        data: {
+          range: { start_date: string; end_date: string; days: number };
+          summary: {
+            total_rooms: number;
+            room_nights_available: number;
+            room_nights_occupied: number;
+            occupancy_rate: number;
+          };
+          daily: {
+            date: string;
+            total_rooms: number;
+            occupied_rooms: number;
+            occupancy_rate: number;
+          }[];
+          by_room_type: {
+            room_type: { id: string; name: string };
+            total_rooms: number;
+            room_nights_available: number;
+            room_nights_occupied: number;
+            occupancy_rate: number;
+          }[];
+        };
+      };
+
+      expect(data.range).toEqual({ start_date: "2026-07-10", end_date: "2026-07-12", days: 3 });
+      expect(data.summary).toEqual({
+        total_rooms: 2,
+        room_nights_available: 6,
+        room_nights_occupied: 4,
+        occupancy_rate: 66.67,
+      });
+      expect(data.daily).toEqual([
+        { date: "2026-07-10", total_rooms: 2, occupied_rooms: 1, occupancy_rate: 50 },
+        { date: "2026-07-11", total_rooms: 2, occupied_rooms: 2, occupancy_rate: 100 },
+        { date: "2026-07-12", total_rooms: 2, occupied_rooms: 1, occupancy_rate: 50 },
+      ]);
+      expect(data.by_room_type).toHaveLength(1);
+      expect(data.by_room_type[0]).toEqual({
+        room_type: { id: reportRoomTypeId, name: "Report Type" },
+        total_rooms: 2,
+        room_nights_available: 6,
+        room_nights_occupied: 4,
+        occupancy_rate: 66.67,
+      });
+    });
+
+    test("computes cash-basis revenue by date, room type, and payment method", async () => {
+      const res = await request(
+        `/api/admin/reports/revenue?start_date=2026-07-10&end_date=2026-07-12&room_type_id=${reportRoomTypeId}`,
+        { token: adminToken },
+      );
+      expect(res.status).toBe(200);
+
+      const { data } = (await res.json()) as {
+        data: {
+          range: { days: number };
+          currency: string;
+          summary: {
+            gross_revenue: number;
+            refunds_total: number;
+            net_revenue: number;
+            paid_payment_count: number;
+            refund_count: number;
+          };
+          daily: {
+            date: string;
+            gross_revenue: number;
+            refunds_total: number;
+            net_revenue: number;
+            paid_payment_count: number;
+            refund_count: number;
+          }[];
+          by_room_type: {
+            room_type: { id: string; name: string };
+            gross_revenue: number;
+            refunds_total: number;
+            net_revenue: number;
+          }[];
+          by_payment_method: { method: string; gross_revenue: number; payment_count: number }[];
+        };
+      };
+
+      expect(data.range.days).toBe(3);
+      expect(data.currency).toBe("IDR");
+      expect(data.summary).toEqual({
+        gross_revenue: 1000000,
+        refunds_total: 300000,
+        net_revenue: 700000,
+        paid_payment_count: 3,
+        refund_count: 1,
+      });
+      expect(data.daily).toEqual([
+        {
+          date: "2026-07-10",
+          gross_revenue: 500000,
+          refunds_total: 0,
+          net_revenue: 500000,
+          paid_payment_count: 1,
+          refund_count: 0,
+        },
+        {
+          date: "2026-07-11",
+          gross_revenue: 300000,
+          refunds_total: 300000,
+          net_revenue: 0,
+          paid_payment_count: 1,
+          refund_count: 1,
+        },
+        {
+          date: "2026-07-12",
+          gross_revenue: 200000,
+          refunds_total: 0,
+          net_revenue: 200000,
+          paid_payment_count: 1,
+          refund_count: 0,
+        },
+      ]);
+      expect(data.by_room_type).toEqual([
+        {
+          room_type: { id: reportRoomTypeId, name: "Report Type" },
+          gross_revenue: 1000000,
+          refunds_total: 300000,
+          net_revenue: 700000,
+        },
+      ]);
+      expect(data.by_payment_method).toEqual([
+        { method: "qris", gross_revenue: 300000, payment_count: 1 },
+        { method: "va", gross_revenue: 700000, payment_count: 2 },
+      ]);
+    });
+
+    test("validates the date range and requires report permissions", async () => {
+      expect(
+        (
+          await request(
+            "/api/admin/reports/occupancy?start_date=2026-07-12&end_date=2026-07-10",
+            { token: adminToken },
+          )
+        ).status,
+      ).toBe(400);
+
+      expect(
+        (
+          await request("/api/admin/reports/revenue?end_date=2026-07-12", {
+            token: adminToken,
+          })
+        ).status,
+      ).toBe(400);
+
+      expect(
+        (
+          await request(
+            "/api/admin/reports/occupancy?start_date=2024-01-01&end_date=2025-06-01",
+            { token: adminToken },
+          )
+        ).status,
+      ).toBe(400);
+
+      expect(
+        (
+          await request(
+            "/api/admin/reports/occupancy?start_date=2026-07-10&end_date=2026-07-12",
+            { token: reportToken },
+          )
+        ).status,
+      ).toBe(403);
+
+      expect(
+        (
+          await request(
+            "/api/admin/reports/revenue?start_date=2026-07-10&end_date=2026-07-12",
+            { token: reportToken },
+          )
+        ).status,
+      ).toBe(403);
+    });
   });
 });
 

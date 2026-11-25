@@ -710,7 +710,48 @@ const migrations: Migration[] = [
         "UPDATE room_types SET total_rooms = (SELECT COUNT(*) FROM rooms WHERE room_type_id = room_types.id)",
       );
     },
-  }
+  },
+  {
+    id: 12,
+    name: "refunds_and_reviews_schema",
+    up: (db) =>
+      db.executeMultiple(`
+        CREATE TABLE IF NOT EXISTS refunds (
+          id TEXT PRIMARY KEY CHECK(id GLOB '${UUID_GLOB}'),
+          reservation_id INTEGER NOT NULL REFERENCES reservations(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+          payment_id TEXT NOT NULL UNIQUE REFERENCES payments(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+          amount INTEGER NOT NULL CHECK(amount > 0),
+          reason TEXT CHECK(reason IS NULL OR (length(trim(reason)) > 0 AND length(reason) <= 500)),
+          status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+          requested_by INTEGER REFERENCES users(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+          reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+          reviewed_at TEXT,
+          review_note TEXT CHECK(review_note IS NULL OR length(review_note) <= 500),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS idx_refunds_status_created_at ON refunds(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_refunds_reservation_id ON refunds(reservation_id);
+
+        CREATE TABLE IF NOT EXISTS reviews (
+          id INTEGER PRIMARY KEY,
+          reservation_id INTEGER NOT NULL UNIQUE REFERENCES reservations(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+          rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+          comment TEXT CHECK(comment IS NULL OR (length(trim(comment)) > 0 AND length(comment) <= 1000)),
+          hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0, 1)),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS idx_reviews_created_at ON reviews(created_at);
+        CREATE INDEX IF NOT EXISTS idx_reviews_rating ON reviews(rating);
+
+        CREATE INDEX IF NOT EXISTS idx_reservations_status_check_dates ON reservations(status, check_in, check_out);
+        CREATE INDEX IF NOT EXISTS idx_payments_status_paid_at ON payments(status, paid_at);
+        CREATE INDEX IF NOT EXISTS idx_refunds_status_reviewed_at ON refunds(status, reviewed_at);
+      `),
+  },
 ];
 
 export async function migrate(database: Client = db): Promise<void> {
